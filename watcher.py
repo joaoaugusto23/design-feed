@@ -403,6 +403,14 @@ def _hn_role(first_line, body_lines):
     for seg in re.split(r"\s+[|\u2022\u00b7]\s+|\s*\|\s*", first_line)[1:]:
         pieces += [p.strip() for p in re.split(r"[,;]", seg)]
     pieces += [l.strip(" -*\u2022:") for l in body_lines if 3 < len(l) <= 80 and not l.rstrip().endswith(".")]
+    # Role lists inside sentences ("Hiring: Senior Engineer, Product Designer, SRE"): short pieces only,
+    # and none that read like a sentence ("you'll work with our product designer").
+    for l in body_lines:
+        for p in re.split(r"[,;:]|\band\b", l):
+            p = p.strip(" -*\u2022.()")
+            words = p.lower().split()
+            if 1 < len(words) <= 6 and not set(words) & {"our", "with", "you", "we", "your", "the", "a", "an", "to"}:
+                pieces.append(p)
     for p in pieces:
         if title_ok(p):
             return p
