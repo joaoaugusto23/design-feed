@@ -441,6 +441,9 @@ def get_hn(slug, discovery=False):
         wp = "remote" if REMOTE_RE.search(first) else None
         jobs.append(job(f"hn:whoishiring:{c.get('id')}", company, role, first,
                         f"https://news.ycombinator.com/item?id={c.get('id')}", parse_time(c.get("created_at")), wp))
+    good = sum(1 for j in jobs if matches(j)[0])
+    print(f"Hacker News ({story.get('title')}): {len(data.get('children') or [])} posts, "
+          f"{len(jobs)} mention a design role, {good} remote and open to the US.")
     return jobs
 
 
@@ -800,6 +803,8 @@ def main():
     age_cutoff = NOW - timedelta(days=max_age) if max_age > 0 else None
     for (ats, slug, source), jobs, err in results:
         key = f"{ats}:{slug.lower()}"
+        if err and source == "extra":
+            print(f"Couldn't check {ats} {slug}: {err}")
         if err:
             if source == "manual":
                 failed.append(((ats, slug), str(err)))
