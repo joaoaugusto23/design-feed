@@ -36,7 +36,7 @@ PAGES_IN_ROTATION = 5                                  # result pages 1-5, one p
 SITES = [
     "job-boards.greenhouse.io", "boards.greenhouse.io", "jobs.lever.co", "jobs.ashbyhq.com",
     "myworkdayjobs.com", "jobs.smartrecruiters.com", "apply.workable.com",
-    "breezy.hr", "bamboohr.com", "recruitee.com",
+    "breezy.hr", "bamboohr.com", "recruitee.com", "ats.rippling.com",
 ]
 HEADER = ("# Companies found automatically by discover.py (runs weekly).\n"
           "# Don't edit by hand; put your own picks in companies.txt instead.\n"

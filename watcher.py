@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-Job watcher: checks company job pages on nine hiring systems,
+Job watcher: checks company job pages on ten hiring systems, plus Hacker News "Who is hiring?",
 finds new design roles that match settings.toml, and emails you about them.
 
-Reads Greenhouse, Lever, Ashby, Workable, SmartRecruiters, Recruitee, BambooHR, Breezy and Workday.
+Reads Greenhouse, Lever, Ashby, Workable, SmartRecruiters, Recruitee, BambooHR, Breezy, Workday and Rippling.
 You shouldn't need to edit this file. Change settings.toml and companies.txt instead.
 """
 import json
@@ -19,7 +19,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
-from html import escape
+from html import escape, unescape
 from pathlib import Path
 
 try:
@@ -48,8 +48,10 @@ URL_PATTERNS = [
     ("bamboohr", re.compile(r"(?:https?://)?([\w-]+)\.bamboohr\.com", re.I)),
     ("breezy", re.compile(r"(?:https?://)?([\w-]+)\.breezy\.hr", re.I)),
     ("workday", re.compile(r"(?:https?://)?([\w-]+\.wd\d+)\.myworkdayjobs\.com/(?:[a-z]{2}-[A-Z]{2}/)?([\w-]+)", re.I)),
+    ("rippling", re.compile(r"ats\.rippling\.com/(?:[a-z]{2}-[A-Za-z]{2}/)?([\w-]+)", re.I)),
 ]
-ATS_NAMES = ("greenhouse", "lever", "ashby", "workable", "smartrecruiters", "recruitee", "bamboohr", "breezy", "workday")
+ATS_NAMES = ("greenhouse", "lever", "ashby", "workable", "smartrecruiters", "recruitee", "bamboohr", "breezy", "workday",
+             "rippling")
 NOT_COMPANY = {"www", "api", "app", "help", "support", "blog", "jobs", "j", "careers", "embed", "marketplace",
                "partners", "status", "docs", "wday", "job", "oneclick-ui", "sr-jobs", "static", "assets", "login"}
 
@@ -97,6 +99,8 @@ def load_companies():
     companies, problems, seen = [], [], set()
     read_company_file(ROOT / "companies.txt", "manual", seen, companies, problems)
     read_company_file(ROOT / "discovered.txt", "discovered", seen, companies, problems)
+    if SETTINGS.get("hacker_news", True):
+        companies.append(("hn", "whoishiring", "extra"))   # the monthly Hacker News "Who is hiring?" thread
     return companies, problems
 
 
@@ -355,9 +359,86 @@ def get_workday(slug, discovery=False):
     return jobs
 
 
+def get_rippling(slug, discovery=False):
+    data = fetch_json(f"https://api.rippling.com/platform/api/ats/v1/board/{urllib.parse.quote(slug)}/jobs")
+    merged = {}   # Rippling lists a job once per location: merge them into one
+    for j in data if isinstance(data, list) else []:
+        uid = j.get("uuid") or j.get("id")
+        if not uid:
+            continue
+        loc = (j.get("workLocation") or {}).get("label") or ""
+        if uid in merged:
+            if loc and loc not in merged[uid]["location"]:
+                merged[uid]["location"] = (merged[uid]["location"] + "; " + loc).strip("; ")
+            continue
+        merged[uid] = job(f"rippling:{slug.lower()}:{uid}", pretty(slug), j.get("name"), loc,
+                          j.get("url") or f"https://ats.rippling.com/{slug}/jobs/{uid}")
+    jobs = list(merged.values())
+    for j in jobs:
+        locs = [l.strip() for l in j["location"].split(";") if l.strip()]
+        if locs and all(l.lower().startswith("remote") for l in locs):
+            j["workplace"] = "remote"
+        # Rippling labels end in a country, like "Remote (Austin, Texas, US)" or "Remote (Berlin, DE)".
+        codes = []
+        for l in locs:
+            m = re.search(r"\(([^)]*)\)\s*$", l) or re.search(r"(.*)", l)
+            last = m.group(1).split(",")[-1].strip()
+            if last.lower() in ("us", "usa", "united states"):
+                codes.append("US")
+            elif len(last) == 2 and last.isupper():
+                codes.append(last)
+        if "US" in codes:
+            j["country"] = "US"
+        elif codes and len(codes) == len(locs):
+            j["country"] = codes[0]
+    return jobs
+
+
+HN_API = "https://hn.algolia.com/api/v1"
+
+
+def _hn_role(first_line, body_lines):
+    """Finds the design role in a Hacker News job post: in the first line, or a short line listing roles."""
+    pieces = []
+    for seg in re.split(r"\s+[|\u2022\u00b7]\s+|\s*\|\s*", first_line)[1:]:
+        pieces += [p.strip() for p in re.split(r"[,;]", seg)]
+    pieces += [l.strip(" -*\u2022:") for l in body_lines if 3 < len(l) <= 80 and not l.rstrip().endswith(".")]
+    for p in pieces:
+        if title_ok(p):
+            return p
+    return None
+
+
+def get_hn(slug, discovery=False):
+    """Design roles from this month's Hacker News "Who is hiring?" thread (one job per top-level comment)."""
+    hits = fetch_json(f"{HN_API}/search_by_date?tags=story,author_whoishiring&hitsPerPage=10").get("hits") or []
+    story = next((h for h in hits if (h.get("title") or "").lower().startswith("ask hn: who is hiring")), None)
+    if not story:
+        return []
+    data = fetch_json(f"{HN_API}/items/{story['objectID']}")
+    jobs = []
+    for c in data.get("children") or []:
+        text = c.get("text") or ""
+        if not text:
+            continue
+        lines = [unescape(re.sub(r"<[^>]+>", " ", part)).strip() for part in re.split(r"(?i)<p>|<br\s*/?>", text)]
+        lines = [re.sub(r"\s+", " ", l) for l in lines if l.strip()]
+        if not lines:
+            continue
+        first = lines[0][:300]
+        role = _hn_role(first, lines[1:40])
+        if not role:
+            continue
+        company = re.sub(r"\s*\(.*?\)", "", re.split(r"\s*[|\u2022\u00b7]\s*", first)[0]).strip()[:60] or "Hacker News"
+        wp = "remote" if REMOTE_RE.search(first) else None
+        jobs.append(job(f"hn:whoishiring:{c.get('id')}", company, role, first,
+                        f"https://news.ycombinator.com/item?id={c.get('id')}", parse_time(c.get("created_at")), wp))
+    return jobs
+
+
 FETCHERS = {"greenhouse": get_greenhouse, "lever": get_lever, "ashby": get_ashby, "workable": get_workable,
             "smartrecruiters": get_smartrecruiters, "recruitee": get_recruitee, "bamboohr": get_bamboohr,
-            "breezy": get_breezy, "workday": get_workday}
+            "breezy": get_breezy, "workday": get_workday, "rippling": get_rippling, "hn": get_hn}
 
 
 def check_company(company):
@@ -426,8 +507,10 @@ def matches(job):
 
     if SETTINGS.get("require_us", True):
         country = (job["country"] or "").strip().lower()
-        is_us = country in ("us", "usa", "united states", "united states of america") \
-            or bool(US_RE.search(loc)) or bool(US_CODE_RE.search(loc))
+        us_country = country in ("us", "usa", "united states", "united states of america")
+        # ", DE" can be Delaware or Germany: trust a 2-letter state code only when no other country is given
+        is_us = us_country or bool(US_RE.search(loc)) \
+            or (bool(US_CODE_RE.search(loc)) and (not country or us_country))
         is_br = SETTINGS.get("allow_brazil", False) and (country in BRAZIL_COUNTRIES or bool(BRAZIL_RE.search(loc)))
         if not (is_us or is_br):
             if country or NON_US_RE.search(loc):
@@ -595,14 +678,20 @@ def build_email(new, already, failed, problems, first_run, total):
         lead = (f"Your job watcher is working. It checked {total - len(failed)} companies. "
                 f"From now on you'll get an email only when a new matching role appears.")
     else:
-        names = list(dict.fromkeys(j["company"] for j in new or already))
+        listed = new or already
+        names = list(dict.fromkeys([j["company"] for j in listed if not is_job_board(j)]
+                                   + [j["company"] for j in listed if is_job_board(j)]))
         shown = ", ".join(names[:3]) + (f" +{len(names) - 3} more" if len(names) > 3 else "")
         n = len(new)
         subject = (f"{n} new design role{'s' if n != 1 else ''}: {shown}" if new
                    else f"Recent design roles at newly added companies: {shown}")
         lead = "Apply soon while the list of applicants is still short." if new else ""
 
-    h1, t1 = section("New since the last check", "These just appeared.", new)
+    boards = [j for j in new if is_job_board(j)]
+    h1, t1 = section("New since the last check", "These just appeared.", [j for j in new if not is_job_board(j)])
+    hb, tb = section("From job boards",
+                     "Reposted by job boards like Jobgether, which often hide the real company. "
+                     "Worth a look, but you may already have the original from another alert.", boards)
     h2, t2 = section("Already open" if first_run else "At companies just added to your watch list",
                      "These were posted before the watcher started checking these companies, "
                      "so they aren't brand new, but they're recent enough to be worth a look.", already)
@@ -622,8 +711,8 @@ def build_email(new, already, failed, problems, first_run, total):
     li_h, li_t = linkedin_box()
     html = (f'<div style="font-family:-apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:640px;'
             f'color:#1b2030;line-height:1.45"><p style="font-size:15px">{escape(lead)}</p>'
-            f'{li_h}{h1}{h2}{fix_h}</div>')
-    text = f"{lead}\n{li_t}{t1}{t2}{fix_t}"
+            f'{li_h}{h1}{h2}{hb}{fix_h}</div>')
+    text = f"{lead}\n{li_t}{t1}{t2}{tb}{fix_t}"
     return subject, text, html
 
 
@@ -648,6 +737,29 @@ def send_email(subject, text, html):
 
 # ---------------------------------------------------------------- main
 
+REPEAT_DAYS = 30       # don't email the same title at the same company again within this many days
+LOCATION_WORDS = {"remote", "us", "usa", "united", "states", "america", "north", "hybrid", "onsite", "on", "site",
+                  "anywhere", "only", "based"}
+
+
+def is_job_board(j):
+    """Roles reposted by job boards (like Jobgether), which often hide the real company."""
+    company = (j.get("company") or "").lower()
+    return any(b.lower() in company for b in SETTINGS.get("job_board_companies", ["jobgether"]))
+
+
+def repeat_key(j):
+    """Same company + same title (ignoring job codes and location words) counts as the same role."""
+    def norm(text):
+        text = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", (text or "").lower())
+        words = re.sub(r"[^a-z0-9]+", " ", text).split()
+        return " ".join(w for w in words if w not in LOCATION_WORDS and not w.isdigit())
+    key = f"{norm(j['company'])}|{norm(j['title'])}"
+    if is_job_board(j):        # job boards hide the company, so the location helps tell roles apart
+        key += "|" + norm(j.get("location"))
+    return key
+
+
 RECENT_DAYS = 7        # for newly found companies, still mention roles posted this recently
 MAX_RECENT_LISTED = 60
 DROP_AFTER_404S = 3    # auto-found companies are dropped after this many "not found" checks in a row
@@ -664,6 +776,10 @@ def main():
     fails = state.setdefault("fails", {})
     dropped = set(state.get("dropped", []))
 
+    emailed = state.setdefault("emailed", {})   # repeat_key -> when it was last emailed
+    repeat_cutoff = NOW - timedelta(days=REPEAT_DAYS)
+    keys_this_run = set()
+    repeats = 0
     SEEN_IDS.update(seen)
     to_check = [c for c in companies if not (c[2] == "discovered" and f"{c[0]}:{c[1].lower()}" in dropped)]
     with ThreadPoolExecutor(max_workers=24) as pool:
@@ -680,7 +796,7 @@ def main():
             if source == "manual":
                 failed.append(((ats, slug), str(err)))
                 print(f"Couldn't check {ats} {slug}: {err}")
-            elif isinstance(err, NotFound):
+            elif source == "discovered" and isinstance(err, NotFound):
                 fails[key] = fails.get(key, 0) + 1
                 if fails[key] >= DROP_AFTER_404S:
                     dropped.add(key)
@@ -701,6 +817,12 @@ def main():
                 continue
             job["note"] = note
             seen[job["id"]] = NOW.isoformat()
+            rk = repeat_key(job)
+            last = parse_time(emailed.get(rk))
+            if rk in keys_this_run or (last and last > repeat_cutoff):
+                repeats += 1      # same role reposted, or listed twice: remember it, but don't email it again
+                continue
+            keys_this_run.add(rk)
             if quiet:
                 # A company the finder just added: only mention roles that are still fresh.
                 if job["posted"] and job["posted"] >= recent_cutoff:
@@ -711,6 +833,11 @@ def main():
             else:
                 new.append(job)
         known_companies.add(key)
+
+    already_shown = already[:MAX_RECENT_LISTED]
+    for j in new + already_shown:
+        emailed[repeat_key(j)] = NOW.isoformat()
+    state["emailed"] = {k: v for k, v in emailed.items() if parse_time(v) and parse_time(v) > repeat_cutoff}
 
     cutoff = NOW - timedelta(days=120)
     state["jobs"] = {k: v for k, v in seen.items() if parse_time(v) and parse_time(v) > cutoff}
@@ -725,11 +852,13 @@ def main():
     counts = {"manual": manual_total, "manual_ok": manual_total - len(failed),
               "discovered": sum(1 for c in to_check if c[2] == "discovered"), "dropped": len(dropped)}
     print(f"Checked {len(to_check)} companies ({counts['discovered']} found automatically). "
-          f"New: {len(new)}. Already open: {len(already)}.")
+          f"New: {len(new)}. Already open: {len(already)}. Repeats skipped: {repeats}.")
 
     if (first_run or new or already) and match_analysis:
         try:
-            match_analysis.analyze_jobs(new + already)   # newest first; skips quietly if not set up
+            direct = [j for j in new + already if not is_job_board(j)]
+            boards = [j for j in new + already if is_job_board(j)]
+            match_analysis.analyze_jobs(direct + boards)   # real companies first; skips quietly if not set up
         except Exception as e:
             print(f"Match analysis skipped: {e}")
     if first_run or new or already:

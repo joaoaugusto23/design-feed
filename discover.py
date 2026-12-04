@@ -30,7 +30,7 @@ OUT_FILE = ROOT / "discovered.txt"
 PATTERNS = [  # most useful first, in case the archive is slow and time runs out
     "job-boards.greenhouse.io/*", "boards.greenhouse.io/*", "jobs.lever.co/*", "jobs.ashbyhq.com/*",
     "*.myworkdayjobs.com", "jobs.smartrecruiters.com/*", "apply.workable.com/*",
-    "*.breezy.hr", "*.bamboohr.com", "*.recruitee.com",
+    "*.breezy.hr", "*.bamboohr.com", "*.recruitee.com", "ats.rippling.com/*",
 ]
 CRAWLS_TO_USE = 3  # the three most recent archives (one alone can miss a whole site)
 # Sites the recent archives barely cover: also read this many older archives for them.
@@ -39,7 +39,7 @@ MAX_PAGES_PER_PATTERN = 300  # safety limit per site
 TIME_PER_PATTERN = 10 * 60  # seconds per site, so one slow site can't use up the whole run
 EXTRA_TIME_LIMIT = 20 * 60  # seconds for reading the older archives, in total
 HARVEST_TIME_LIMIT = 100 * 60  # seconds spent reading the archive, at most
-LOWERCASE_NAMES = {"greenhouse", "lever", "recruitee", "bamboohr", "breezy"}
+LOWERCASE_NAMES = {"greenhouse", "lever", "recruitee", "bamboohr", "breezy", "rippling"}
 
 
 def get(url, timeout=60):

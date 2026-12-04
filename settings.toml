@@ -76,3 +76,12 @@ builtin_days = 1
 
 # Show a Wellfound Product Designer link in the alert email? (true or false)
 wellfound = true
+
+# Also check the monthly Hacker News "Who is hiring?" thread for design roles? (true or false)
+hacker_news = true
+
+# Job boards that repost other companies' roles (often hiding the company name).
+# Their roles go in a separate "From job boards" section at the bottom of each email.
+job_board_companies = [
+  "jobgether",
+]

@@ -24,13 +24,15 @@ import urllib.parse
 import urllib.request
 from html import escape, unescape
 
-# Set a GEMINI_MODEL variable to force one model. Otherwise these are tried in order,
-# moving to the next if Google says a model name doesn't exist (they retire old ones).
-MODELS = [os.environ["GEMINI_MODEL"].strip()] if os.environ.get("GEMINI_MODEL", "").strip() else \
-    ["gemini-3.8-flash", "gemini-2.5-flash", "gemini-flash-latest"]
+# Set a GEMINI_MODEL variable to force one model. Otherwise the watcher asks Google which
+# Flash models exist right now (they retire old names often) and tries them in order:
+# the newest regular Flash models first, then the "Lite" ones, which are busy less often.
+FALLBACK_MODELS = ["gemini-flash-latest", "gemini-flash-lite-latest", "gemini-3.8-flash"]
+MODELS = []                    # filled in on first use by pick_models()
+MAX_MODELS = 5
 MAX_JOBS_PER_RUN = 10          # most roles analyzed in one email
 SECONDS_BETWEEN_CALLS = 5      # keeps us under the free tier's per-minute limit
-TIME_BUDGET_SECONDS = 90       # stop analyzing after this long, send the email anyway
+TIME_BUDGET_SECONDS = 180      # stop analyzing after this long, send the email anyway
 MAX_JD_CHARS = 12000
 MAX_RESUME_CHARS = 15000
 
@@ -62,6 +64,20 @@ def html_to_text(html):
     return text.strip()
 
 
+def _long_strings(data, out=None):
+    """Every long piece of text inside a JSON answer (descriptions live in different keys per site)."""
+    out = [] if out is None else out
+    if isinstance(data, dict):
+        for v in data.values():
+            _long_strings(v, out)
+    elif isinstance(data, list):
+        for v in data:
+            _long_strings(v, out)
+    elif isinstance(data, str) and len(data) > 200 and not data.startswith("http"):
+        out.append(data)
+    return out
+
+
 def fetch_description(job):
     """Best effort. Returns plain text of the posting, or '' if it can't be loaded."""
     parts = (job.get("id") or "").split(":", 2)
@@ -79,6 +95,12 @@ def fetch_description(job):
                 bits.append((item.get("text") or "") + "\n" + html_to_text(item.get("content")))
             bits.append(data.get("additionalPlain") or html_to_text(data.get("additional")))
             text = "\n".join(b for b in bits if b)
+        elif ats == "rippling":
+            data = _get(f"https://api.rippling.com/platform/api/ats/v1/board/{q(slug)}/jobs/{q(jid)}", True)
+            text = "\n".join(html_to_text(t) for t in _long_strings(data))
+        elif ats == "hn":
+            data = _get(f"https://hn.algolia.com/api/v1/items/{q(jid)}", True)
+            text = html_to_text(data.get("text") or "")
         elif ats == "ashby":
             data = _get(f"https://api.ashbyhq.com/posting-api/job-board/{q(slug)}", True)
             for j in data.get("jobs", []):
@@ -127,6 +149,52 @@ Return JSON only, with exactly these keys:
 }}"""
 
 
+SKIP_WORDS = ("image", "tts", "audio", "live", "embedding", "native", "thinking", "computer", "robotics", "exp")
+
+
+def _version(name):
+    m = re.search(r"gemini-(\d+(?:\.\d+)?)", name)
+    return float(m.group(1)) if m else 0.0
+
+
+def pick_models():
+    """Which Gemini Flash models to try, best first. Asks Google once per run."""
+    if MODELS:
+        return MODELS
+    forced = os.environ.get("GEMINI_MODEL", "").strip()
+    if forced:
+        MODELS.append(forced)
+        return MODELS
+    names = []
+    try:
+        key = os.environ.get("GEMINI_API_KEY", "").strip()
+        req = urllib.request.Request("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000",
+                                     headers={"x-goog-api-key": key})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            listed = json.loads(r.read().decode("utf-8")).get("models") or []
+        for m in listed:
+            name = (m.get("name") or "").removeprefix("models/")
+            if ("generateContent" in (m.get("supportedGenerationMethods") or [])
+                    and name.startswith("gemini-") and "flash" in name
+                    and not any(w in name for w in SKIP_WORDS)):
+                names.append(name)
+    except Exception as e:
+        print(f"  Couldn't list Gemini models ({e}), using the built-in list.")
+    if names:
+        order = lambda n: ("preview" in n, -_version(n), len(n))     # stable releases first, newest first
+        regular = sorted((n for n in names if "lite" not in n and "latest" not in n), key=order)
+        lite = sorted((n for n in names if "lite" in n and "latest" not in n), key=order)
+        latest = [n for n in ("gemini-flash-latest", "gemini-flash-lite-latest") if n in names]
+        # Alternate regular and Lite, so a busy spell on one kind doesn't sink every try.
+        mixed = [n for pair in zip(regular[:2] + [None] * 2, lite[:2] + [None] * 2) for n in pair if n]
+        picked = list(dict.fromkeys(mixed + latest))[:MAX_MODELS]
+    else:
+        picked = list(FALLBACK_MODELS)
+    MODELS.extend(picked)
+    print(f"  Gemini models to try, in order: {', '.join(MODELS)}")
+    return MODELS
+
+
 def _ask_model(model, prompt, thinking=True):
     key = os.environ.get("GEMINI_API_KEY", "").strip()
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(model)}:generateContent"
@@ -143,11 +211,12 @@ def _ask_model(model, prompt, thinking=True):
     }).encode("utf-8")
     req = urllib.request.Request(url, data=body, headers={
         "Content-Type": "application/json", "x-goog-api-key": key})
-    with urllib.request.urlopen(req, timeout=40) as r:
+    with urllib.request.urlopen(req, timeout=45) as r:
         return json.loads(r.read().decode("utf-8"))
 
 
-RETRY_PAUSE = 4      # seconds to wait before one retry when Google says it is busy
+PER_ROLE_SECONDS = 100   # stop trying more models for one role after this long
+RETRY_PAUSE = 6      # seconds to wait before one retry when Google says it is busy
 BUSY_CODES = (500, 502, 503, 504)
 
 
@@ -179,13 +248,20 @@ def _try_model(model, prompt):
 
 def call_gemini(prompt):
     data = None
-    for model in list(MODELS):
-        is_last = model == MODELS[-1]
+    models = pick_models()
+    started = time.time()
+    for model in list(models):
+        is_last = model == models[-1]
+        if data is None and model != models[0] and time.time() - started > PER_ROLE_SECONDS:
+            raise RuntimeError("Gemini is too slow right now (every model was busy or timed out)")
         try:
             data = _try_model(model, prompt)
         except ModelError as e:
-            if e.code == 429:
+            if e.code == 429 and is_last:
                 raise RateLimited("Gemini free limit reached")
+            if e.code == 429:                       # each model has its own free limit: try the next one
+                print(f"  Gemini model {model} hit its free limit, trying the next one.")
+                continue
             error = RuntimeError(f"Gemini error {e.code} on {model}: {e.detail[:200]}")
             if e.code in (404,) + BUSY_CODES and not is_last:
                 print(f"  Gemini model {model} unavailable ({e.code}), trying the next one.")
@@ -196,9 +272,9 @@ def call_gemini(prompt):
                 print(f"  Gemini model {model} didn't answer ({e}), trying the next one.")
                 continue
             raise RuntimeError(f"couldn't reach Gemini ({e})")
-        if MODELS[0] != model:
-            MODELS.remove(model)
-            MODELS.insert(0, model)             # remember the one that works for the rest of this run
+        if models[0] != model:
+            models.remove(model)
+            models.insert(0, model)             # remember the one that works for the rest of this run
         break
     cands = data.get("candidates") or []
     if not cands:
@@ -254,7 +330,7 @@ def analyze_jobs(jobs, call=None, describe=None, sleep=time.sleep):
     done = 0
     failures = 0
     for j in jobs[:MAX_JOBS_PER_RUN]:
-        if failures >= 2:                       # Gemini looks down: don't wait on every remaining role
+        if failures >= 3:                       # Gemini looks down: don't wait on every remaining role
             j["analysis_note"] = "skipped after repeated Gemini errors"
             continue
         if time.time() - started > TIME_BUDGET_SECONDS:
