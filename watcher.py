@@ -605,6 +605,8 @@ BOARDS = {
 
 def get_board(slug, discovery=False):
     jobs = BOARDS[slug][0](discovery)
+    for j in jobs:
+        j["board"] = BOARDS[slug][2]
     good = sum(1 for j in jobs if matches(j)[0])
     print(f"{BOARDS[slug][2]}: {len(jobs)} listings, {good} match your settings.")
     return jobs
@@ -820,7 +822,7 @@ def job_html(j):
             f'color:#fff;padding:7px 14px;border-radius:8px;text-decoration:none;font-size:14px">Open and apply</a>'
             + "".join(f' <a href="{escape(url)}" style="display:inline-block;border:1px solid #c9cfdc;color:#2f4bd8;'
                       f'padding:6px 12px;border-radius:8px;text-decoration:none;font-size:14px;margin-left:6px">'
-                      f'{escape(label)}</a>' for label, url in linkedin_links(j["company"]))
+                      f'{escape(label)}</a>' for label, url in extra_links(j) + linkedin_links(j["company"]))
             + '</div></td></tr>')
 
 
@@ -833,7 +835,7 @@ def job_text(j):
               else match_analysis.render_note_text(j["analysis_note"]) if j.get("analysis_note") else None)
              if match_analysis else None,
              f"  {j['url']}"]
-    parts += [f"  {label}: {url}" for label, url in linkedin_links(j["company"])]
+    parts += [f"  {label}: {url}" for label, url in extra_links(j) + linkedin_links(j["company"])]
     return "\n".join(p for p in parts if p)
 
 
@@ -940,6 +942,71 @@ MAX_RECENT_LISTED = 60
 DROP_AFTER_404S = 3    # auto-found companies are dropped after this many "not found" checks in a row
 
 
+def norm_name(text):
+    return re.sub(r"[^a-z0-9]+", "", re.sub(r"\(.*?\)|\b(inc|llc|ltd|corp|co|gmbh|labs?|hq)\b\.?", "", (text or "").lower()))
+
+
+ATS_BOARD_URLS = {
+    "greenhouse": "https://job-boards.greenhouse.io/{}", "lever": "https://jobs.lever.co/{}",
+    "ashby": "https://jobs.ashbyhq.com/{}", "workable": "https://apply.workable.com/{}",
+    "smartrecruiters": "https://jobs.smartrecruiters.com/{}", "recruitee": "https://{}.recruitee.com",
+    "bamboohr": "https://{}.bamboohr.com/careers", "breezy": "https://{}.breezy.hr",
+    "rippling": "https://ats.rippling.com/{}/jobs",
+}
+
+
+def add_direct_links(results, jobs):
+    """Job boards often ask you to sign up before showing the apply link. For their roles, this finds the same
+    role on the company's own job page (from the companies the watcher already checks), or at least the
+    company's job page, and always adds a Google search that usually lands on the real posting."""
+    by_role, by_company = {}, {}
+    for (ats, slug, source), found, err in results:
+        if err or ats in ("board", "hn"):
+            continue
+        board_url = ATS_BOARD_URLS.get(ats, "").format(slug) if ats in ATS_BOARD_URLS else None
+        names = {norm_name(slug), norm_name(pretty(slug))}
+        for j in found:
+            names.add(norm_name(j["company"]))
+            by_role.setdefault((norm_name(j["company"]), norm_name(j["title"])), j["url"])
+        for n in names:
+            if n and board_url:
+                by_company.setdefault(n, board_url)
+    for j in jobs:
+        if not j.get("board"):
+            continue
+        j["board_url"] = j["url"]
+        board_note = f"Found on {j['board']}."
+        c, t = norm_name(j["company"]), norm_name(j["title"])
+        direct = by_role.get((c, t))
+        if not direct:   # same company, title written a little differently ("Senior Product Designer, Growth")
+            direct = next((u for (rc, rt), u in by_role.items() if rc == c and rt and (rt in t or t in rt)), None)
+        if direct:
+            j["url"], j["direct"] = direct, True
+            board_note += " Open and apply goes straight to the company's own posting."
+        else:
+            if by_company.get(c):
+                j["company_jobs"] = by_company[c]
+            board_note += (" It may ask you to sign up. To skip that, use the "
+                           + ("company job page or Find on company site buttons." if j.get("company_jobs")
+                              else "Find on company site button."))
+        j["note"] = f"{j['note']} {board_note}" if j.get("note") else board_note
+        q = f'"{j["company"]}" "{j["title"]}" apply'
+        j["google"] = "https://www.google.com/search?" + urllib.parse.urlencode({"q": q})
+
+
+def extra_links(j):
+    """Buttons shown under a job board role, after Open and apply."""
+    out = []
+    if j.get("board"):
+        if j.get("company_jobs"):
+            out.append((f"{j['company']} job page", j["company_jobs"]))
+        if j.get("google") and not j.get("direct"):
+            out.append(("Find on company site", j["google"]))
+        if j.get("direct") and j.get("board_url"):
+            out.append((f"Listing on {j['board']}", j["board_url"]))
+    return out
+
+
 def main():
     companies, problems = load_companies()
     if not companies:
@@ -1040,6 +1107,7 @@ def main():
     print(f"Checked {len(to_check)} companies ({counts['discovered']} found automatically). "
           f"New: {len(new)}. Already open: {len(already)}. Repeats skipped: {repeats}.")
 
+    add_direct_links(results, new + already)
     if (first_run or new or already) and match_analysis:
         try:
             direct = [j for j in new + already if not is_job_board(j)]
