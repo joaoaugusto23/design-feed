@@ -80,6 +80,18 @@ wellfound = true
 # Also check the monthly Hacker News "Who is hiring?" thread for design roles? (true or false)
 hacker_news = true
 
+# Job boards to check for design roles. Delete a line to stop checking that board.
+# Each board is checked every 30 to 60 minutes (Remotive every 6 hours, as it asks).
+# Their roles go through the same title and location rules as everything else.
+job_boards = [
+  "weworkremotely",
+  "remoteok",
+  "himalayas",
+  "workingnomads",
+  "remotive",
+  "woodyjobs",
+]
+
 # Job boards that repost other companies' roles (often hiding the company name).
 # Their roles go in a separate "From job boards" section at the bottom of each email.
 job_board_companies = [

@@ -3,7 +3,8 @@
 Job watcher: checks company job pages on ten hiring systems, plus Hacker News "Who is hiring?",
 finds new design roles that match settings.toml, and emails you about them.
 
-Reads Greenhouse, Lever, Ashby, Workable, SmartRecruiters, Recruitee, BambooHR, Breezy, Workday and Rippling.
+Reads Greenhouse, Lever, Ashby, Workable, SmartRecruiters, Recruitee, BambooHR, Breezy, Workday and Rippling,
+plus the job boards listed under job_boards in settings.toml (We Work Remotely, Remote OK, Himalayas...).
 You shouldn't need to edit this file. Change settings.toml and companies.txt instead.
 """
 import json
@@ -16,6 +17,7 @@ import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
@@ -101,6 +103,11 @@ def load_companies():
     read_company_file(ROOT / "discovered.txt", "discovered", seen, companies, problems)
     if SETTINGS.get("hacker_news", True):
         companies.append(("hn", "whoishiring", "extra"))   # the monthly Hacker News "Who is hiring?" thread
+    for name in SETTINGS.get("job_boards", []):
+        if name in BOARDS:
+            companies.append(("board", name, "extra"))
+        else:
+            problems.append(f"job_boards in settings.toml has '{name}', which isn't a board the watcher knows")
     return companies, problems
 
 
@@ -447,9 +454,166 @@ def get_hn(slug, discovery=False):
     return jobs
 
 
+# ---------------------------------------------------------------- job boards
+
+def fetch_text(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (personal-job-watcher/1.0)"})
+    last = None
+    for _ in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=25) as r:
+                return r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                raise RateLimited("the job site asked us to slow down; will retry next run")
+            last = e
+        except Exception as e:
+            last = e
+    raise RuntimeError(f"couldn't load ({last})")
+
+
+def strip_html(text):
+    return re.sub(r"\s+", " ", unescape(re.sub(r"<[^>]+>", " ", text or ""))).strip()
+
+
+def epoch(value):
+    try:
+        return datetime.fromtimestamp(float(value), tz=timezone.utc)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+US_TEXT_RE = re.compile(r"\bUS\b|\bUSA\b|U\.S\.|United States|North America|Americas")
+
+
+def location_from_text(text):
+    """For boards that only describe the location in the job text: builds a short location from the start of it."""
+    text = (text or "")[:600]
+    parts = []
+    if REMOTE_RE.search(text):
+        parts.append("Remote")
+    if US_TEXT_RE.search(text):
+        parts.append("United States")
+    if BRAZIL_RE.search(text):
+        parts.append("Brazil")
+    if len(parts) < 2 or parts == ["Remote"]:
+        m = NON_US_RE.search(text)
+        if m and "United States" not in parts:
+            parts.append(m.group(0))
+    return ", ".join(parts)
+
+
+def rss_items(url):
+    root = ET.fromstring(fetch_text(url).encode("utf-8"))
+    for item in root.iter("item"):
+        yield {child.tag.split("}")[-1]: (child.text or "") for child in item}
+
+
+def board_weworkremotely(discovery=False):
+    jobs = []
+    for it in rss_items("https://weworkremotely.com/categories/remote-design-jobs.rss"):
+        company, _, title = it.get("title", "").partition(": ")
+        if not title:
+            company, title = "We Work Remotely", company
+        loc = join_loc("Remote", it.get("region"), it.get("country"), it.get("state"))
+        jobs.append(job(f"board:wwr:{it.get('guid') or it.get('link')}", company.strip(), title.strip(), loc,
+                        it.get("link"), parse_rss_date(it.get("pubDate")), "remote", True))
+    return jobs
+
+
+def parse_rss_date(value):
+    try:
+        from email.utils import parsedate_to_datetime
+        dt = parsedate_to_datetime(value)
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except Exception:
+        return parse_time(value)
+
+
+def board_remoteok(discovery=False):
+    jobs = []
+    for j in fetch_json("https://remoteok.com/api?tag=design"):
+        if not isinstance(j, dict) or not j.get("position"):
+            continue   # the first entry is Remote OK's terms, not a job
+        jobs.append(job(f"board:remoteok:{j.get('id')}", j.get("company") or "Remote OK", j.get("position"),
+                        join_loc("Remote", j.get("location")), j.get("url") or j.get("apply_url"),
+                        parse_time(j.get("date")) or epoch(j.get("epoch")), "remote", True))
+    return jobs
+
+
+def board_himalayas(discovery=False):
+    jobs, seen_ids = [], set()
+    for words in SETTINGS.get("linkedin_searches", ["product designer", "ux designer"]):
+        data = fetch_json("https://himalayas.app/jobs/api/search?" + urllib.parse.urlencode({"q": words}))
+        for j in data.get("jobs") or []:
+            gid = j.get("guid") or j.get("applicationLink")
+            if gid in seen_ids:
+                continue
+            seen_ids.add(gid)
+            places = j.get("locationRestrictions") or []
+            places = [p.get("name") if isinstance(p, dict) else p for p in places]
+            loc = join_loc("Remote", ", ".join(str(p) for p in places if p) or None)
+            jobs.append(job(f"board:himalayas:{gid}", j.get("companyName") or "Himalayas", j.get("title"), loc,
+                            j.get("applicationLink") or gid, epoch(j.get("pubDate")), "remote", True))
+    return jobs
+
+
+def board_workingnomads(discovery=False):
+    jobs = []
+    for j in fetch_json("https://www.workingnomads.com/api/exposed_jobs/"):
+        jobs.append(job(f"board:workingnomads:{j.get('url')}", j.get("company_name") or "Working Nomads",
+                        j.get("title"), join_loc("Remote", j.get("location")), j.get("url"),
+                        parse_time(j.get("pub_date")), "remote", True))
+    return jobs
+
+
+def board_remotive(discovery=False):
+    jobs = []
+    data = fetch_json("https://remotive.com/api/remote-jobs?category=design")
+    for j in data.get("jobs") or []:
+        jobs.append(job(f"board:remotive:{j.get('id')}", j.get("company_name") or "Remotive", j.get("title"),
+                        join_loc("Remote", j.get("candidate_required_location")), j.get("url"),
+                        parse_time(j.get("publication_date")), "remote", True))
+    return jobs
+
+
+def board_woodyjobs(discovery=False):
+    jobs = []
+    for it in rss_items("https://www.woodyjobs.com/rss.xml"):
+        raw = it.get("title", "")
+        title, sep, company = raw.rpartition(" at ")
+        if not sep:
+            title, company = raw, "Woody Jobs"
+        company = re.sub(r"\s*\(.*?\)", "", company).strip() or "Woody Jobs"
+        text = strip_html(it.get("description"))
+        jobs.append(job(f"board:woodyjobs:{it.get('guid') or it.get('link')}", company, title.strip(),
+                        location_from_text(text), it.get("link"), parse_rss_date(it.get("pubDate"))))
+    return jobs
+
+
+# name in settings.toml -> (reader, minutes to wait between checks, name shown in logs)
+# Remotive asks for only a few checks a day, so it's checked every 6 hours.
+BOARDS = {
+    "weworkremotely": (board_weworkremotely, 30, "We Work Remotely"),
+    "remoteok": (board_remoteok, 30, "Remote OK"),
+    "himalayas": (board_himalayas, 60, "Himalayas"),
+    "workingnomads": (board_workingnomads, 60, "Working Nomads"),
+    "remotive": (board_remotive, 360, "Remotive"),
+    "woodyjobs": (board_woodyjobs, 60, "Woody Jobs"),
+}
+
+
+def get_board(slug, discovery=False):
+    jobs = BOARDS[slug][0](discovery)
+    good = sum(1 for j in jobs if matches(j)[0])
+    print(f"{BOARDS[slug][2]}: {len(jobs)} listings, {good} match your settings.")
+    return jobs
+
+
 FETCHERS = {"greenhouse": get_greenhouse, "lever": get_lever, "ashby": get_ashby, "workable": get_workable,
             "smartrecruiters": get_smartrecruiters, "recruitee": get_recruitee, "bamboohr": get_bamboohr,
-            "breezy": get_breezy, "workday": get_workday, "rippling": get_rippling, "hn": get_hn}
+            "breezy": get_breezy, "workday": get_workday, "rippling": get_rippling, "hn": get_hn,
+            "board": get_board}
 
 
 def check_company(company):
@@ -792,7 +956,14 @@ def main():
     keys_this_run = set()
     repeats = 0
     SEEN_IDS.update(seen)
-    to_check = [c for c in companies if not (c[2] == "discovered" and f"{c[0]}:{c[1].lower()}" in dropped)]
+    board_last = state.setdefault("board_last", {})   # when each job board was last checked
+    def board_due(c):
+        if c[0] != "board":
+            return True
+        last = parse_time(board_last.get(c[1]))
+        return not last or NOW - last >= timedelta(minutes=BOARDS[c[1]][1] - 5)
+    to_check = [c for c in companies
+                if not (c[2] == "discovered" and f"{c[0]}:{c[1].lower()}" in dropped) and board_due(c)]
     with ThreadPoolExecutor(max_workers=24) as pool:
         results = list(pool.map(check_company, to_check))
 
@@ -816,6 +987,8 @@ def main():
                     fails.pop(key, None)
             continue
         fails.pop(key, None)
+        if ats == "board":
+            board_last[slug] = NOW.isoformat()
         newly_added = key not in known_companies
         quiet = newly_added and source == "discovered" and not first_run
         for job in jobs:
