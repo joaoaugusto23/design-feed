@@ -2,6 +2,6 @@
 
 Your list (companies.txt): watching 55 of 55 successfully.
 
-Found automatically (discovered.txt): watching 19318 companies. 3470 were dropped because their job pages no longer exist.
+Found automatically (discovered.txt): watching 19323 companies. 3471 were dropped because their job pages no longer exist.
 
 Everything on your list is working.
