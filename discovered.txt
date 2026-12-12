@@ -22798,3 +22798,5 @@ ashby noeri
 lever quantum-health
 rippling blink-charging-inc
 lever termgrid
+ashby linqapp
+smartrecruiters Yoyo
